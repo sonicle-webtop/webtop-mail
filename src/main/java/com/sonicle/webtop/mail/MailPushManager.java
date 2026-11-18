@@ -33,12 +33,18 @@
  */
 package com.sonicle.webtop.mail;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import com.sonicle.webtop.core.app.ServiceManager;
 import com.sonicle.webtop.core.app.WT;
 import com.sonicle.webtop.core.app.WebTopApp;
+import com.sonicle.webtop.core.app.devicepush.DevicePushEvent;
+import com.sonicle.webtop.core.app.devicepush.DevicePushListener;
+import com.sonicle.webtop.core.app.devicepush.DevicePushManager;
 import com.sonicle.webtop.core.sdk.ServiceMessage;
 import com.sonicle.webtop.core.sdk.UserProfileId;
-import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -52,45 +58,37 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Mobile push subscription seam (application-wide singleton). A registered
- * device does two things:
+ * Mail side of the mobile push seam (application-wide singleton). Devices,
+ * gateway links and delivery are owned by core's {@link DevicePushManager};
+ * this class reacts to the subscriptions of a user's devices:
  * <ul>
- * <li>holds a durable SUBSCRIPTION reference on the user's shared MailManager
- * (registry ref prefix {@code m:}), so the per-user machinery — folder caches,
- * IMAP IDLE — stays alive with zero web sessions and zero REST traffic;</li>
- * <li>subscribes the user to the manager's event fan-out: every folder event
- * is forwarded to the configured {@link MailPushGateway} together with a
- * snapshot of the user's device ids.</li>
+ * <li>each device holds a durable SUBSCRIPTION reference on the user's shared
+ * MailManager (registry ref prefix {@code m:}), so the per-user machinery —
+ * folder caches, IMAP IDLE — stays alive with zero web sessions and zero REST
+ * traffic;</li>
+ * <li>the user is hooked into the manager's event fan-out: every folder event
+ * is translated into a {@link DevicePushEvent} and handed to core.</li>
  * </ul>
- *
- * <p>The default gateway is a logging no-op: this class is the seam, the real
- * delivery bridge (e.g. towards an external nodejs gateway doing FCM/APNs)
- * plugs in later via {@link #setGateway}.</p>
- *
- * <p>Subscriptions are IN-MEMORY only: they do not survive a webapp restart.
- * A durable implementation must persist device registrations and re-subscribe
- * them at startup (binding a proper Subject before calling
- * {@link #subscribe}, which warms the machinery through the caller's
- * security context).</p>
  *
  * @author gbulfon
  */
-public class MailPushManager {
+public class MailPushManager implements DevicePushListener {
 	private static final Logger logger = LoggerFactory.getLogger(MailPushManager.class);
 	private static final MailPushManager INSTANCE = new MailPushManager();
+	private static final Gson GSON = new Gson();
 
 	public static MailPushManager getInstance() {
 		return INSTANCE;
 	}
 
-	private static final MailPushGateway NOOP_GATEWAY = new MailPushGateway() {
-		@Override
-		public void pushMailEvent(UserProfileId profileId, Set<String> deviceIds, String accountId, String foldername, MailEventType type, ServiceMessage msg) {
-			if (logger.isDebugEnabled()) logger.debug("[push-noop] {} {}:{} {} -> {} device(s)", profileId, accountId, foldername, type, deviceIds.size());
-		}
-	};
+	// Hard caps on per-event UID/item counts shipped on the wire. Anything
+	// larger is omitted, which the mobile client interprets as "do a full
+	// folder refresh" — safer than blowing the ~4 KB APNs / FCM payload budget.
+	private static final int FLAGS_ITEMS_CAP = 30;
+	private static final int MDEL_UIDS_CAP = 200;
+	// A new-mail banner delivered long after the fact (gateway outage) is noise
+	private static final long RECENT_TTL_MILLIS = 10 * 60 * 1000L;
 
-	private volatile MailPushGateway gateway = NOOP_GATEWAY;
 	private final ConcurrentHashMap<UserProfileId, UserSubscription> subscriptions = new ConcurrentHashMap<>();
 	private volatile String serviceId = null;
 
@@ -113,9 +111,8 @@ public class MailPushManager {
 	//The app-launch signal itself (X-WT-App-Launch header, dedupe, debounce,
 	//eviction of ALL sessionless-only managers) is CORE-OWNED: it is processed
 	//at the auth layer on any service's API call (see core AuthBearer /
-	//ServiceManager.onAppLaunch). This module only (a) forwards the equivalent
-	//signal when a KNOWN push device re-registers, and (b) listens for the
-	//evictions to re-attach its durable push state on the fresh mail instance.
+	//ServiceManager.onAppLaunch). This module only listens for the evictions
+	//to re-attach its durable push state on the fresh mail instance.
 	private final ServiceManager.SessionlessEvictionListener evictionListener = new ServiceManager.SessionlessEvictionListener() {
 		@Override
 		public void onSessionlessManagersEvicted(UserProfileId profileId, java.util.List<String> evictedServiceIds) {
@@ -124,6 +121,21 @@ public class MailPushManager {
 	};
 
 	private MailPushManager() {}
+
+	/**
+	 * Hooks this module into core's device-push seam and app-launch pipeline
+	 * (called by the module's BackgroundService, undone at its cleanup).
+	 * Devices already known to core are replayed to {@link #onDeviceAdded}.
+	 */
+	public void register() {
+		WT.addSessionlessEvictionListener(evictionListener);
+		DevicePushManager.getInstance().addListener(this);
+	}
+
+	public void unregister() {
+		DevicePushManager.getInstance().removeListener(this);
+		WT.removeSessionlessEvictionListener(evictionListener);
+	}
 
 	private ExecutorService getWarmupExecutor() {
 		synchronized (warmupLock) {
@@ -165,10 +177,10 @@ public class MailPushManager {
 	}
 
 	private void enqueueWarmup(UserProfileId profileId, MailManager mmgr) {
-		//capture the caller's authenticated Subject NOW (subscribe runs with the
-		//target user's Subject bound, see NodejsMailPushGateway.dispatchSubscribe)
-		//and re-bind it on the pool thread: initAccounts resolves profile data
-		//through RunContext/WT, which need it on the running thread
+		//capture the caller's Subject NOW (listener callbacks run with the target
+		//user's Subject bound, see DevicePushListener) and re-bind it on the pool
+		//thread: initAccounts resolves profile data through RunContext/WT, which
+		//need it on the running thread
 		Subject subject = null;
 		try {
 			subject = SecurityUtils.getSubject();
@@ -203,20 +215,12 @@ public class MailPushManager {
 	}
 
 	/**
-	 * Plugs in the real outbound gateway (null restores the logging no-op).
+	 * A device was registered for a user: acquires the durable subscription ref
+	 * on the shared MailManager, kicks the machinery warm-up (async) and hooks
+	 * the user into the event fan-out. Idempotent per (user, deviceId).
 	 */
-	public void setGateway(MailPushGateway gateway) {
-		this.gateway = (gateway != null) ? gateway : NOOP_GATEWAY;
-	}
-
-	/**
-	 * Registers a device for a user: acquires the durable subscription ref on
-	 * the shared MailManager, kicks the machinery warm-up (async) and hooks the
-	 * user into the event fan-out. Idempotent per (user, deviceId). Must be
-	 * called with the caller's Subject bound (e.g. from an authenticated REST
-	 * request): the background warm-up runs under that security context.
-	 */
-	public synchronized void subscribe(UserProfileId profileId, String deviceId) {
+	@Override
+	public synchronized void onDeviceAdded(UserProfileId profileId, String deviceId) {
 		//NB: a re-subscribe of a known device is NOT an app-launch signal.
 		//Devices and the gateway re-send subscribe frames for housekeeping
 		//(reconnects, periodic token re-registration, gateway-boot
@@ -231,44 +235,32 @@ public class MailPushManager {
 			return;
 		}
 		UserSubscription us = subscriptions.computeIfAbsent(profileId, UserSubscription::new);
-		us.deviceIds.add(deviceId);
 		us.manager = mmgr;
 		mmgr.registerMailEventListener(us); //CopyOnWriteArraySet: re-add is a no-op
 		enqueueWarmup(profileId, mmgr); //throttled: see warm-up executor above
-		logger.info("[{}] push device '{}' subscribed ({} total)", profileId, deviceId, us.deviceIds.size());
-	}
-
-	/**
-	 * Hooks this module into core's app-launch pipeline (registered by the
-	 * module's BackgroundService, unregistered at its cleanup).
-	 */
-	public void registerEvictionListener() {
-		WT.addSessionlessEvictionListener(evictionListener);
-	}
-
-	public void unregisterEvictionListener() {
-		WT.removeSessionlessEvictionListener(evictionListener);
 	}
 
 	/**
 	 * Core evicted the profile's sessionless-only managers (app-launch signal,
-	 * arriving on any service's API call or from a device re-registration). If
-	 * MAIL was among them, the old holder's m: refs and fan-out listener died
-	 * with it: re-acquire the subscription refs of ALL the user's devices,
-	 * re-hook the listener on the fresh instance and kick the throttled
-	 * machinery warm-up. No-push users need nothing here — their fresh
-	 * instance materializes and warms on the app's own (access-token
-	 * authenticated) next call; resolving it on THIS thread could yield a
-	 * throwaway (non-app auth) whose warm-up would leak an IMAP stack.
+	 * arriving on any service's API call). If MAIL was among them, the old
+	 * holder's m: refs and fan-out listener died with it: re-acquire the
+	 * subscription refs of ALL the user's devices, re-hook the listener on the
+	 * fresh instance and kick the throttled machinery warm-up. No-push users
+	 * need nothing here — their fresh instance materializes and warms on the
+	 * app's own (access-token authenticated) next call; resolving it on THIS
+	 * thread could yield a throwaway (non-app auth) whose warm-up would leak
+	 * an IMAP stack.
 	 */
 	private void reattachPushState(UserProfileId profileId, java.util.List<String> evictedServiceIds) {
 		String sid = getServiceId();
 		if (!evictedServiceIds.contains(sid)) return; //mail was young or absent: refs still valid
 		UserSubscription us = subscriptions.get(profileId);
-		if (us == null || us.deviceIds.isEmpty()) return;
+		if (us == null) return;
+		Set<String> deviceIds = DevicePushManager.getInstance().getDeviceIds(profileId);
+		if (deviceIds.isEmpty()) return;
 		synchronized (this) {
 			MailManager fresh = null;
-			for (String devId : us.deviceIds) {
+			for (String devId : deviceIds) {
 				MailManager m = (MailManager)WT.acquireServiceManagerSubscription(sid, profileId, devId);
 				if (m != null) fresh = m;
 			}
@@ -276,39 +268,35 @@ public class MailPushManager {
 				us.manager = fresh;
 				fresh.registerMailEventListener(us);
 				enqueueWarmup(profileId, fresh);
-				logger.info("[{}] push state re-attached on rebuilt manager ({} devices)", profileId, us.deviceIds.size());
+				logger.trace("[{}] push state re-attached on rebuilt manager ({} devices)", profileId, deviceIds.size());
 			}
 		}
 	}
 
 	/**
-	 * Unregisters a device; when it was the user's last one, unhooks the user
-	 * from the fan-out. Releasing the subscription ref lets the idle sweeper
-	 * reclaim the machinery once no other refs remain. Safe to call for a
+	 * A device was unregistered; when it was the user's last one, unhooks the
+	 * user from the fan-out. Releasing the subscription ref lets the idle
+	 * sweeper reclaim the machinery once no other refs remain. Safe for a
 	 * device that was never (or no longer is) subscribed.
 	 */
-	public synchronized void unsubscribe(UserProfileId profileId, String deviceId) {
-		boolean lastDeviceGone = false;
-		UserSubscription us = subscriptions.get(profileId);
-		if (us != null) {
-			us.deviceIds.remove(deviceId);
-			if (us.deviceIds.isEmpty()) {
-				subscriptions.remove(profileId);
+	@Override
+	public synchronized void onDeviceRemoved(UserProfileId profileId, String deviceId, boolean lastDevice) {
+		if (lastDevice) {
+			UserSubscription us = subscriptions.remove(profileId);
+			if (us != null) {
 				MailManager mmgr = us.manager;
 				if (mmgr != null) mmgr.unregisterMailEventListener(us);
-				lastDeviceGone = true;
 			}
-			logger.info("[{}] push device '{}' unsubscribed ({} remaining)", profileId, deviceId, us.deviceIds.size());
 		}
 		WT.releaseServiceManagerSubscription(getServiceId(), profileId, deviceId);
-		if (lastDeviceGone) {
+		if (lastDevice) {
 			//the app world logged out everywhere: free the machinery (IMAP idle
 			//stacks, stores) NOW instead of holding it through the idle grace —
 			//symmetric to web logout tearing down the session-private manager.
 			//Straggler-safe (evictNow contract): in-flight REST finishes on the
 			//orphan; any later call lazily rebuilds a fresh instance.
 			if (WT.evictSharedManager(getServiceId(), profileId)) {
-				logger.info("[{}] last push device gone: mail app-manager evicted immediately", profileId);
+				logger.trace("[{}] last push device gone: mail app-manager evicted immediately", profileId);
 			}
 		}
 	}
@@ -320,12 +308,11 @@ public class MailPushManager {
 	}
 
 	/**
-	 * Per-user fan-out hook: forwards every event to the gateway with a device
-	 * snapshot. Runs on idle/scan threads — never throws.
+	 * Per-user fan-out hook: hands every event to core. Runs on idle/scan
+	 * threads — never throws.
 	 */
 	private class UserSubscription implements MailEventListener {
 		final UserProfileId profileId;
-		final Set<String> deviceIds = ConcurrentHashMap.newKeySet();
 		volatile MailManager manager;
 
 		UserSubscription(UserProfileId profileId) {
@@ -335,10 +322,140 @@ public class MailPushManager {
 		@Override
 		public void onMailEvent(String accountId, String foldername, MailEventType type, ServiceMessage msg) {
 			try {
-				gateway.pushMailEvent(profileId, new LinkedHashSet<>(deviceIds), accountId, foldername, type, msg);
+				WT.pushToDevices(profileId, toDevicePushEvent(accountId, foldername, type, msg));
 			} catch (Throwable t) {
-				logger.error("[{}] push gateway error", profileId, t);
+				logger.error("[{}] push error", profileId, t);
 			}
 		}
 	}
+
+	/**
+	 * Every event is forwarded: the gateway needs per-folder counts to keep
+	 * in-app unseen indicators live, and is the one authority on what turns
+	 * into a user-visible push versus a data-only update.
+	 * Field names and order are the wire contract with the gateway and the
+	 * mobile apps.
+	 */
+	private DevicePushEvent toDevicePushEvent(String accountId, String foldername, MailEventType type, ServiceMessage msg) {
+		final DevicePushEvent event;
+		switch (type) {
+			case UNREAD:
+				//cumulative: only the latest count per folder matters
+				event = new DevicePushEvent(getServiceId(), type.name(), DevicePushEvent.DeliveryClass.STATE);
+				break;
+			case RECENT:
+				//the only type producing a user-visible notification
+				event = new DevicePushEvent(getServiceId(), type.name(), DevicePushEvent.DeliveryClass.ALERT).ttl(RECENT_TTL_MILLIS);
+				break;
+			default:
+				//FLAGS, MDEL: without their detail the client refreshes the folder
+				event = new DevicePushEvent(getServiceId(), type.name(), DevicePushEvent.DeliveryClass.DELTA).degradeDrops("items", "uids");
+		}
+		event.coalesceKey(accountId + "|" + foldername);
+
+		JsonObject payload = null;
+		try {
+			Object po = (msg != null) ? msg.getPayload() : null;
+			JsonElement el = (po != null) ? GSON.toJsonTree(po) : null;
+			if (el != null && el.isJsonObject()) payload = el.getAsJsonObject();
+		} catch (Throwable t) {
+			logger.debug("could not read payload of {}", type, t);
+		}
+
+		event.field("accountId", accountId);
+		event.field("folder", foldername);
+		event.field("type", type.name());
+		event.field("count", extractCount(type, payload));
+		JsonObject alert = extractAlert(type, payload);
+		if (alert != null) event.field("alert", alert);
+		JsonArray items = extractItems(type, payload);
+		if (items != null) event.field("items", items);
+		JsonArray uids = extractUids(type, payload);
+		if (uids != null) event.field("uids", uids);
+		JsonObject openTo = extractOpenTo(type, foldername, payload);
+		if (openTo != null) event.field("openTo", openTo);
+		return event;
+	}
+
+	/**
+	 * The folder unread count, for UNREAD only: null for RECENT (banner event;
+	 * the count comes from the following UNREAD dispatch), FLAGS and MDEL.
+	 */
+	private Integer extractCount(MailEventType type, JsonObject payload) {
+		if (type != MailEventType.UNREAD || payload == null) return null;
+		JsonElement u = payload.get("unread");
+		if (u == null || !u.isJsonPrimitive() || !u.getAsJsonPrimitive().isNumber()) return null;
+		return u.getAsInt();
+	}
+
+	/**
+	 * FLAGS payload: JsFlagsChangedMessage.items — a list of per-UID flag
+	 * snapshots the mobile client can apply in place without refetching.
+	 * A list larger than {@link #FLAGS_ITEMS_CAP} is dropped entirely: the
+	 * client interprets a missing items array as "unknown scope — refresh".
+	 * A null items on the source (server-side bulk operation) is the same
+	 * refresh signal.
+	 */
+	private JsonArray extractItems(MailEventType type, JsonObject payload) {
+		if (type != MailEventType.FLAGS || payload == null) return null;
+		JsonElement itemsEl = payload.get("items");
+		if (itemsEl == null || !itemsEl.isJsonArray()) return null;
+		JsonArray arr = itemsEl.getAsJsonArray();
+		if (arr.size() > FLAGS_ITEMS_CAP) return null;
+		JsonArray out = new JsonArray();
+		for (JsonElement e : arr) {
+			if (e.isJsonObject()) out.add(e.getAsJsonObject());
+		}
+		return out;
+	}
+
+	/**
+	 * MDEL payload: JsMessagesDeletedMessage.uids — a list of removed UIDs.
+	 * Capped at {@link #MDEL_UIDS_CAP}; larger deletions drop through as
+	 * "refresh" for the same reason as {@link #extractItems}.
+	 */
+	private JsonArray extractUids(MailEventType type, JsonObject payload) {
+		if (type != MailEventType.MDEL || payload == null) return null;
+		JsonElement uidsEl = payload.get("uids");
+		if (uidsEl == null || !uidsEl.isJsonArray()) return null;
+		JsonArray arr = uidsEl.getAsJsonArray();
+		if (arr.size() > MDEL_UIDS_CAP) return null;
+		JsonArray out = new JsonArray();
+		for (JsonElement e : arr) {
+			if (e.isJsonPrimitive() && e.getAsJsonPrimitive().isNumber()) out.add(e.getAsLong());
+		}
+		return out;
+	}
+
+	/**
+	 * Routing hint for a tappable notification: which folder + UID the mobile
+	 * client should open when the user taps the banner. Only meaningful for
+	 * RECENT. Null without a UID: the client then falls back to the folder list.
+	 */
+	private JsonObject extractOpenTo(MailEventType type, String foldername, JsonObject payload) {
+		if (type != MailEventType.RECENT || payload == null) return null;
+		JsonElement u = payload.get("uid");
+		if (u == null || !u.isJsonPrimitive() || !u.getAsJsonPrimitive().isNumber()) return null;
+		long uid = u.getAsLong();
+		if (uid < 0) return null;
+		JsonObject out = new JsonObject();
+		out.addProperty("folder", foldername);
+		out.addProperty("uid", uid);
+		return out;
+	}
+
+	/**
+	 * For RECENT events, a banner alert (title=subject, body=from). Null for
+	 * everything else, so the gateway sends a silent update.
+	 */
+	private JsonObject extractAlert(MailEventType type, JsonObject payload) {
+		if (type != MailEventType.RECENT || payload == null) return null;
+		String from = payload.has("from") && payload.get("from").isJsonPrimitive() ? payload.get("from").getAsString() : "";
+		String subject = payload.has("subject") && payload.get("subject").isJsonPrimitive() ? payload.get("subject").getAsString() : "";
+		JsonObject alert = new JsonObject();
+		alert.addProperty("title", subject);
+		alert.addProperty("body", from);
+		return alert;
+	}
+	
 }
